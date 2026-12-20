@@ -112,6 +112,10 @@ impl std::fmt::Debug for MpvLibrary {
 }
 
 /// Builds the deterministic DLL search list for `libmpv-2.dll` / `mpv-2.dll`.
+///
+/// Only checks an explicit override, an absolute `FRAME_MPV_DLL` path, and the
+/// executable directory (plus its controlled `bin/` subdirectory) to avoid
+/// CWD/PATH DLL hijacking.
 #[must_use]
 pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -121,7 +125,10 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
     if let Ok(env_path) = std::env::var("FRAME_MPV_DLL")
         && !env_path.trim().is_empty()
     {
-        paths.push(PathBuf::from(env_path));
+        let p = PathBuf::from(env_path);
+        if p.is_absolute() {
+            paths.push(p);
+        }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -131,24 +138,45 @@ pub fn candidate_mpv_dll_paths(explicit_override: Option<&Path>) -> Vec<PathBuf>
         paths.push(dir.join("bin").join("libmpv-2.dll"));
         paths.push(dir.join("bin").join("mpv-2.dll"));
     }
-    paths.push(PathBuf::from("third_party/mpv/libmpv-2.dll"));
-    paths.push(PathBuf::from("third_party/mpv/mpv-2.dll"));
-    paths.push(PathBuf::from("libmpv-2.dll"));
-    paths.push(PathBuf::from("mpv-2.dll"));
     paths
 }
 
 impl MpvLibrary {
-    /// Dynamically loads `libmpv` from an explicit path, `FRAME_MPV_DLL`, adjacent to
-    /// the executable, `third_party/mpv/`, or `PATH`.
+    /// Dynamically loads `libmpv` from an explicit path, an absolute `FRAME_MPV_DLL`,
+    /// or adjacent to the executable (`<exe_dir>` and `<exe_dir>/bin`).
     pub fn load(explicit_override: Option<&Path>) -> Result<Arc<Self>> {
         let candidates = candidate_mpv_dll_paths(explicit_override);
         let mut last_error = String::from("no candidates attempted");
 
         for candidate in &candidates {
-            // SAFETY: Loading a user-supplied or system `libmpv` DLL via `libloading::Library::new`.
-            // We validate ABI major version and all required symbol names immediately below.
-            match unsafe { Library::new(candidate) } {
+            if !candidate.is_file() {
+                continue;
+            }
+            let load_result = {
+                #[cfg(windows)]
+                {
+                    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x100) |
+                    // LOAD_LIBRARY_SEARCH_APPLICATION_DIR (0x200) |
+                    // LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800)
+                    const SAFE_LOAD_FLAGS: u32 = 0x0000_0100 | 0x0000_0200 | 0x0000_0800;
+                    // SAFETY: Loading a verified-path `libmpv` DLL via restricted Windows search
+                    // flags so transitive dependencies cannot hijack from CWD/PATH. ABI major
+                    // version and all required symbol names are validated immediately below.
+                    unsafe {
+                        libloading::os::windows::Library::load_with_flags(
+                            candidate,
+                            SAFE_LOAD_FLAGS,
+                        )
+                        .map(Library::from)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    // SAFETY: Loading `libmpv` from an explicit or executable-adjacent path.
+                    unsafe { Library::new(candidate) }
+                }
+            };
+            match load_result {
                 Ok(lib) => {
                     return Self::from_library(lib, candidate.clone()).map(Arc::new);
                 }
@@ -499,10 +527,12 @@ mod tests {
         let list = candidate_mpv_dll_paths(Some(custom));
         assert_eq!(list[0], custom);
         assert!(
-            list.iter()
+            !list
+                .iter()
                 .any(|p| p == Path::new("third_party/mpv/libmpv-2.dll"))
         );
-        assert!(list.iter().any(|p| p == Path::new("mpv-2.dll")));
+        assert!(!list.iter().any(|p| p == Path::new("libmpv-2.dll")));
+        assert!(!list.iter().any(|p| p == Path::new("mpv-2.dll")));
     }
 
     #[test]

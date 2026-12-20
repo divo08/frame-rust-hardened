@@ -134,11 +134,10 @@ impl WebWallpaperView {
         // `webview-wallpaper` profile with `HRESULT(0x8007139F)` (`ERROR_INVALID_STATE`).
         const BROWSER_ARGS: &str = "\
             --autoplay-policy=no-user-gesture-required \
-            --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
+            --disable-features=msWebOOUI,msPdfOOUI,Translate,OptimizationHints,MediaRouter,BackForwardCache,Prerender2,PaintHolding,SpareRendererForSitePerProcess,LensOverlay,msEdgeSidebarV2,msEdgeMiniMenu,msEdgeWorkspaces,msEdgeShopping \
             --no-first-run \
             --no-default-browser-check \
             --disable-domain-reliability \
-            --disable-client-side-phishing-detection \
             --disable-breakpad \
             --disable-background-networking \
             --disable-component-update \

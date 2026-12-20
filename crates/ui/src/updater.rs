@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption,
 };
 use windows::core::PCWSTR;
 
@@ -42,6 +43,10 @@ pub struct UpdateCheckResult {
     pub msi_name: Option<String>,
     /// Reported `.msi` asset size in bytes (from GitHub Releases metadata), if available.
     pub msi_size_bytes: Option<u64>,
+    /// Expected lowercase SHA-256 hex digest for the `.msi` asset (from GitHub `digest`), if present.
+    pub msi_sha256: Option<String>,
+    /// Direct download URL for `SHA256SUMS.txt` attached to the release, if present.
+    pub sha256_sums_url: Option<String>,
     /// GitHub Release HTML page URL.
     pub release_url: Option<String>,
     /// Short human-readable summary of release notes.
@@ -87,6 +92,8 @@ struct GithubAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 /// Parsed SemVer core + pre-release flag (`major.minor.patch[-pre]`).
@@ -155,6 +162,8 @@ pub fn check_for_updates() -> UpdateCheckResult {
             msi_url: None,
             msi_name: None,
             msi_size_bytes: None,
+            msi_sha256: None,
+            sha256_sums_url: None,
             release_url: Some(format!(
                 "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
             )),
@@ -177,6 +186,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
                 msi_url: None,
                 msi_name: None,
                 msi_size_bytes: None,
+                msi_sha256: None,
+                sha256_sums_url: None,
                 release_url: Some(format!(
                     "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
                 )),
@@ -194,6 +205,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
             msi_url: None,
             msi_name: None,
             msi_size_bytes: None,
+            msi_sha256: None,
+            sha256_sums_url: None,
             release_url: Some(parsed.html_url),
             release_notes: String::new(),
             error: None,
@@ -216,6 +229,13 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
         .assets
         .iter()
         .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"));
+    let sha256_sums_asset = parsed
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+    let msi_sha256 = msi_asset
+        .and_then(|a| a.digest.as_deref())
+        .and_then(parse_github_sha256_digest);
 
     let summary_notes: String = parsed
         .body
@@ -233,6 +253,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
         msi_url: msi_asset.map(|a| a.browser_download_url.clone()),
         msi_name: msi_asset.map(|a| a.name.clone()),
         msi_size_bytes: msi_asset.and_then(|a| (a.size > 0).then_some(a.size)),
+        msi_sha256,
+        sha256_sums_url: sha256_sums_asset.map(|a| a.browser_download_url.clone()),
         release_url: if parsed.html_url.is_empty() {
             Some(format!(
                 "https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases"
@@ -245,12 +267,56 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
     }
 }
 
-/// Downloads a verified `.msi` installer from GitHub Releases into `%TEMP%\frame-rust-updates\`
+/// Extracts a lowercase 64-character SHA-256 hex digest from GitHub's asset `digest` field
+/// (formatted as `"sha256:<64 hex chars>"`).
+fn parse_github_sha256_digest(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix("sha256:")?.trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Parses a `SHA256SUMS.txt` file (handling UTF-8 BOM, spaces, or `*` binary marker)
+/// and returns the expected lowercase SHA-256 hex digest for `asset_name`.
+#[must_use]
+pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let cleaned = sums_text.trim_start_matches('\u{feff}');
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let name = name_raw.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && name.eq_ignore_ascii_case(asset_name)
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Downloads a verified `.msi` installer from GitHub Releases into a per-run staging directory
 /// without launching it yet (so the caller can shut down all running executables cleanly first).
+///
+/// Strictly requires a matching SHA-256 digest from either `expected_sha256` (GitHub asset
+/// `digest`) or the release's `SHA256SUMS.txt` (`sha256_sums_url`); otherwise refuses installation.
 pub fn download_msi_with_progress<F>(
     msi_url: &str,
     msi_name: Option<&str>,
     expected_size_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    sha256_sums_url: Option<&str>,
     mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
@@ -277,6 +343,63 @@ where
             });
             return Err(err);
         }
+    };
+
+    let safe_name = msi_name
+        .and_then(|n| Path::new(n).file_name().and_then(|f| f.to_str()))
+        .filter(|n| n.to_ascii_lowercase().ends_with(".msi"))
+        .unwrap_or("frame-rust-update.msi");
+
+    // Resolve expected SHA-256 digest from release metadata or `SHA256SUMS.txt`.
+    let resolved_expected_sha256 = if let Some(d) = expected_sha256
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        d.to_ascii_lowercase()
+    } else if let Some(sums_url) = sha256_sums_url {
+        let (shost, spath) = parse_trusted_github_https_url(sums_url).inspect_err(|err| {
+            on_progress(UpdateDownloadProgress {
+                stage: "error".to_string(),
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: expected_total,
+                message: err.clone(),
+            });
+        })?;
+        let sums_bytes = winhttp_https_get_bytes(&shost, &spath, false).map_err(|err| {
+            let msg = format!("failed to fetch SHA256SUMS.txt: {err}");
+            on_progress(UpdateDownloadProgress {
+                stage: "error".to_string(),
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: expected_total,
+                message: msg.clone(),
+            });
+            msg
+        })?;
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        parse_sha256sums_for_asset(&sums_text, safe_name).ok_or_else(|| {
+            let msg = format!("SHA256SUMS.txt does not contain a valid digest for `{safe_name}`");
+            on_progress(UpdateDownloadProgress {
+                stage: "error".to_string(),
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: expected_total,
+                message: msg.clone(),
+            });
+            msg
+        })?
+    } else {
+        let msg =
+            "refusing update install: release lacks SHA-256 digest or SHA256SUMS.txt".to_string();
+        on_progress(UpdateDownloadProgress {
+            stage: "error".to_string(),
+            percent: 0,
+            downloaded_bytes: 0,
+            total_bytes: expected_total,
+            message: msg.clone(),
+        });
+        return Err(msg);
     };
 
     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -323,7 +446,7 @@ where
         percent: 97,
         downloaded_bytes: final_total,
         total_bytes: final_total,
-        message: "Verifying Windows Installer package…".to_string(),
+        message: "Verifying Windows Installer package & SHA-256…".to_string(),
     });
 
     // Verify Windows Installer OLE Compound File magic (`D0 CF 11 E0 A1 B1 1A E1`).
@@ -339,11 +462,25 @@ where
         return Err(err);
     }
 
-    let safe_name = msi_name
-        .and_then(|n| Path::new(n).file_name().and_then(|f| f.to_str()))
-        .filter(|n| n.to_ascii_lowercase().ends_with(".msi"))
-        .unwrap_or("frame-rust-update.msi");
-    let dir = std::env::temp_dir().join("frame-rust-updates");
+    let actual_sha256 = sha256_hex(&bytes);
+    if !constant_time_eq(
+        actual_sha256.as_bytes(),
+        resolved_expected_sha256.as_bytes(),
+    ) {
+        let err = format!(
+            "SHA-256 verification failed for `{safe_name}` (expected {resolved_expected_sha256}, got {actual_sha256})"
+        );
+        on_progress(UpdateDownloadProgress {
+            stage: "error".to_string(),
+            percent: 0,
+            downloaded_bytes: final_total,
+            total_bytes: final_total,
+            message: err.clone(),
+        });
+        return Err(err);
+    }
+
+    let dir = update_staging_dir();
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create update dir `{}`: {e}", dir.display()))?;
     let dest = dir.join(safe_name);
@@ -353,6 +490,10 @@ where
     let _ = fs::remove_file(&dest);
     fs::rename(&tmp_dest, &dest)
         .map_err(|e| format!("failed to finalize installer `{}`: {e}", dest.display()))?;
+    let _ = fs::write(
+        dir.join(format!("{safe_name}.sha256")),
+        &resolved_expected_sha256,
+    );
 
     on_progress(UpdateDownloadProgress {
         stage: "launching".to_string(),
@@ -363,6 +504,16 @@ where
     });
 
     Ok(dest)
+}
+
+/// Returns a per-user, per-process staging directory for update downloads under
+/// `%LOCALAPPDATA%\frame-rust\updates\run-<pid>` (falling back to `%TEMP%` if unset).
+fn update_staging_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("frame-rust").join("updates"))
+        .unwrap_or_else(|| std::env::temp_dir().join("frame-rust-updates"));
+    base.join(format!("run-{}", std::process::id()))
 }
 
 /// PowerShell helper script run detached (`CREATE_NO_WINDOW`) after `frame-rust.exe` tears down
@@ -406,10 +557,21 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 Start-Sleep -Milliseconds 300
 
-# 3. Run unattended passive Windows Installer upgrade (shows native progress bar, zero reboot).
+# 3. Verify SHA-256 again right before running msiexec (reduces local TOCTOU risk).
+$expectedSha256 = $env:FRAME_UPDATE_SHA256
 $exitCode = -1
-if ($msiPath -and (Test-Path -LiteralPath $msiPath)) {
+if ($msiPath -and (Test-Path -LiteralPath $msiPath -PathType Leaf)) {
   try {
+    if (-not $expectedSha256) {
+      Write-Log "Refusing MSI install: missing expected SHA-256"
+      exit 1
+    }
+    $actualSha256 = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToLower()
+    if ($actualSha256 -ne $expectedSha256.ToLower()) {
+      Write-Log "Refusing MSI install: SHA-256 mismatch (expected $expectedSha256, got $actualSha256)"
+      Remove-Item -LiteralPath $msiPath -Force -ErrorAction SilentlyContinue
+      exit 1
+    }
     $quotedMsi = '"' + $msiPath.Replace('"', '""') + '"'
     $msiArgs = @('/i', $quotedMsi, '/passive', '/norestart')
     if ($env:FRAME_UPDATE_MSI_LOG) {
@@ -475,15 +637,56 @@ pub fn launch_detached_msi_upgrade(
     wait_pid: u32,
     relaunch_exe: Option<&Path>,
 ) -> Result<(), String> {
-    let dir = msi_path
+    let canonical_msi = fs::canonicalize(msi_path).map_err(|e| {
+        format!(
+            "failed to canonicalize MSI path `{}`: {e}",
+            msi_path.display()
+        )
+    })?;
+    let meta = fs::symlink_metadata(&canonical_msi)
+        .map_err(|e| format!("failed to inspect MSI `{}`: {e}", canonical_msi.display()))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("refusing non-regular MSI installer file".to_string());
+    }
+    let msi_ext_ok = canonical_msi
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+    if !msi_ext_ok {
+        return Err("refusing installer path without .msi extension".to_string());
+    }
+    let msi_for_ps = strip_extended_length_prefix(&canonical_msi);
+
+    let dir = canonical_msi
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::temp_dir().join("frame-rust-updates"));
+        .unwrap_or_else(update_staging_dir);
+    let sidecar_name = canonical_msi
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid MSI filename".to_string())?;
+    let expected_sha256 = fs::read_to_string(dir.join(format!("{sidecar_name}.sha256")))
+        .map_err(|_| "missing verified SHA-256 sidecar for update installer".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid SHA-256 sidecar for update installer".to_string());
+    }
+
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to prepare updater dir `{}`: {e}", dir.display()))?;
-    let script_path = dir.join("apply-update.ps1");
-    fs::write(&script_path, DETACHED_MSI_UPDATER_PS1)
-        .map_err(|e| format!("failed to write updater script: {e}"))?;
+    let script_path = dir.join(format!("apply-update-{}.ps1", std::process::id()));
+    let _ = fs::remove_file(&script_path);
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&script_path)
+            .map_err(|e| format!("failed to create updater script: {e}"))?;
+        f.write_all(DETACHED_MSI_UPDATER_PS1.as_bytes())
+            .map_err(|e| format!("failed to write updater script: {e}"))?;
+    }
 
     let default_exe = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -511,12 +714,13 @@ pub fn launch_detached_msi_upgrade(
         "Hidden",
         "-File",
     ])
-    .arg(&script_path)
+    .arg(strip_extended_length_prefix(&script_path))
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::null())
     .env("FRAME_UPDATE_PID", wait_pid.to_string())
-    .env("FRAME_UPDATE_MSI", msi_path);
+    .env("FRAME_UPDATE_MSI", msi_for_ps)
+    .env("FRAME_UPDATE_SHA256", expected_sha256);
     if let Some(exe) = relaunch_exe {
         cmd.env("FRAME_UPDATE_EXE", exe);
     }
@@ -539,22 +743,50 @@ pub fn launch_detached_msi_upgrade(
     Ok(())
 }
 
+fn strip_extended_length_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn parse_trusted_github_https_url(url: &str) -> Result<(String, String), String> {
     let rest = url
         .trim()
         .strip_prefix("https://")
         .ok_or_else(|| "update URL must use HTTPS".to_string())?;
+    if rest.contains(['\\', ' ', '\r', '\n', '\0']) {
+        return Err("invalid characters in update URL".to_string());
+    }
     let (host, path) = rest
         .split_once('/')
         .ok_or_else(|| "invalid update URL".to_string())?;
-    let host_lc = host.to_ascii_lowercase();
-    let trusted = host_lc == "github.com"
-        || host_lc == "objects.githubusercontent.com"
-        || host_lc == "release-assets.githubusercontent.com";
-    if !trusted {
-        return Err(format!("refusing untrusted update host `{host}`"));
+    if host.contains('@') || host.contains(':') || host.is_empty() {
+        return Err(format!("invalid update host `{host}`"));
     }
-    Ok((host.to_string(), format!("/{path}")))
+    if path.contains("..") {
+        return Err("invalid traversal sequence in update URL".to_string());
+    }
+    let host_lc = host.to_ascii_lowercase();
+    let full_path = format!("/{path}");
+    let allowed = match host_lc.as_str() {
+        "github.com" => {
+            let expected_prefix = format!(
+                "/{}/{}/releases/download/",
+                GITHUB_REPO_OWNER.to_ascii_lowercase(),
+                GITHUB_REPO_NAME.to_ascii_lowercase()
+            );
+            full_path.to_ascii_lowercase().starts_with(&expected_prefix)
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(format!("refusing untrusted update URL `{url}`"));
+    }
+    Ok((host.to_string(), full_path))
 }
 
 struct OwnedWinHttp(*mut c_void);
@@ -635,8 +867,8 @@ where
     })
     .ok_or_else(|| "WinHttpOpenRequest failed".to_string())?;
 
-    // Follow GitHub release CDN redirects cleanly.
-    let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_le_bytes();
+    // Follow GitHub release CDN redirects while strictly blocking HTTPS->HTTP downgrades.
+    let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_le_bytes();
     // SAFETY: `policy_bytes` is a valid 4-byte `u32` matching `WINHTTP_OPTION_REDIRECT_POLICY`.
     unsafe {
         let _ = WinHttpSetOption(
@@ -660,6 +892,26 @@ where
             .map_err(|e| format!("HTTPS request failed: {e}"))?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())
             .map_err(|e| format!("HTTPS response failed: {e}"))?;
+    }
+
+    // Reject non-2xx HTTP status codes cleanly.
+    let mut status_code: u32 = 0;
+    let mut status_code_size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `status_code` is a valid 4-byte `u32` buffer matching `WINHTTP_QUERY_FLAG_NUMBER`.
+    if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_code_size,
+            std::ptr::null_mut(),
+        )
+    }
+    .is_ok()
+        && !(200..300).contains(&status_code)
+    {
+        return Err(format!("{host} returned HTTP {status_code}"));
     }
 
     // Query server-reported Content-Length for accurate progress percentages.
@@ -726,6 +978,161 @@ where
     Ok(out)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Minimal zero-dependency FIPS 180-4 SHA-256 returning lowercase hex.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,11 +1186,52 @@ mod tests {
     #[test]
     fn rejects_untrusted_update_hosts() {
         assert!(
+            parse_trusted_github_https_url(
+                "https://github.com/aliumutidiz/frame-rust/releases/download/v2.3.1/app.msi"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_trusted_github_https_url(
+                "https://github.com/evil/other-repo/releases/download/v1/a.msi"
+            )
+            .is_err()
+        );
+        assert!(
             parse_trusted_github_https_url("https://github.com/aliumutidiz/frame-rust/a.msi")
-                .is_ok()
+                .is_err()
         );
         assert!(parse_trusted_github_https_url("https://evil.example.com/a.msi").is_err());
-        assert!(parse_trusted_github_https_url("http://github.com/a.msi").is_err());
+        assert!(
+            parse_trusted_github_https_url(
+                "http://github.com/aliumutidiz/frame-rust/releases/download/v1/a.msi"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_trusted_github_https_url(
+                "https://github.com/aliumutidiz/frame-rust/releases/download/../a.msi"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sha256_and_sha256sums_parser_match_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let sums = "\u{feff}ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  frame-rust-v2.3.1-win64-setup.msi\n";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "frame-rust-v2.3.1-win64-setup.msi").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert!(parse_sha256sums_for_asset(sums, "other.msi").is_none());
     }
 
     #[test]

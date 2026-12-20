@@ -47,6 +47,10 @@ pub fn serve_local_asset(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'self' https://frame.localhost blob: data: 'unsafe-inline' 'unsafe-eval'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                )
                 .header(header::CACHE_CONTROL, "public, max-age=3600")
                 .body(Cow::Owned(bytes))
                 .unwrap_or_else(|_| {
